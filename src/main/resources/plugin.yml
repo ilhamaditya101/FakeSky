@@ -1,0 +1,12 @@
+name: FakeSky
+version: '1.0.0'
+main: me.fakesky.FakeSkyPlugin
+api-version: '1.20'
+commands:
+  sky:
+    description: Ubah langit overworld untuk semua player
+    usage: "/sky <wastes|crimson|valley|off>"
+    permission: fakesky.use
+permissions:
+  fakesky.use:
+    default: op

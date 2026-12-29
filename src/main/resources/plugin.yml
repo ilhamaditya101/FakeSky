@@ -5,7 +5,7 @@ api-version: '1.20'
 commands:
   sky:
     description: Ubah langit overworld untuk semua player
-    usage: "/sky <wastes|crimson|valley|off>"
+    usage: "/sky <wastes|crimson|valley|end|off>"
     permission: fakesky.use
 permissions:
   fakesky.use:

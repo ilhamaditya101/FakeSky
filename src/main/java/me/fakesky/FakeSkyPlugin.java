@@ -14,7 +14,6 @@ import net.minecraft.server.players.PlayerList;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.biome.BiomeManager;
-import net.minecraft.world.level.dimension.BuiltinDimensionTypes;
 import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.resources.ResourceLocation;
@@ -31,9 +30,12 @@ import org.bukkit.craftbukkit.v1_20_R1.CraftWorld;
 import org.bukkit.craftbukkit.v1_20_R1.entity.CraftPlayer;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.player.PlayerChangedWorldEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
+import org.bukkit.event.player.PlayerPortalEvent;
+import org.bukkit.event.player.PlayerTeleportEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.event.player.PlayerRespawnEvent;
 import org.bukkit.plugin.java.JavaPlugin;
@@ -41,10 +43,10 @@ import org.bukkit.plugin.java.JavaPlugin;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.HashSet;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
-import java.util.Set;
+import java.util.Map;
 import java.util.UUID;
 
 public final class FakeSkyPlugin extends JavaPlugin implements Listener {
@@ -53,8 +55,11 @@ public final class FakeSkyPlugin extends JavaPlugin implements Listener {
     private static final ResourceKey<DimensionType> END_TYPE = ResourceKey.create(
             Registries.DIMENSION_TYPE, new ResourceLocation("fakesky", "end_sky"));
 
-    /** Player yang client-nya sedang memakai dimension type bergaya End. */
-    private final Set<UUID> endClients = new HashSet<>();
+    private static final ResourceKey<DimensionType> NETHER_TYPE = ResourceKey.create(
+            Registries.DIMENSION_TYPE, new ResourceLocation("fakesky", "nether_sky"));
+
+    /** Dimensi palsu yang sedang dilihat client (NETHER atau END). Tidak ada = asli. */
+    private final Map<UUID, ResourceKey<Level>> fakeClients = new HashMap<>();
 
     /** Langit aktif untuk semua player. null = normal. Cuma satu, jadi tidak bisa di-stack. */
     private String sky;
@@ -110,7 +115,7 @@ public final class FakeSkyPlugin extends JavaPlugin implements Listener {
     @EventHandler
     public void onWorldChange(PlayerChangedWorldEvent event) {
         // Pindah world = client kembali ke dimension type asli
-        endClients.remove(event.getPlayer().getUniqueId());
+        fakeClients.remove(event.getPlayer().getUniqueId());
         if (sky == null) return;
         applyTimeAndWeather(event.getPlayer());
         syncLater(event.getPlayer());
@@ -118,12 +123,29 @@ public final class FakeSkyPlugin extends JavaPlugin implements Listener {
 
     @EventHandler
     public void onRespawn(PlayerRespawnEvent event) {
+        revert(event.getPlayer()); // sebelum server mengirim respawn aslinya
         syncLater(event.getPlayer());
+    }
+
+    // Wajib: kalau client "palsu di Nether" lalu pindah ke Nether asli, client bisa crash
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onTeleport(PlayerTeleportEvent event) {
+        beforeWorldChange(event);
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onPortal(PlayerPortalEvent event) {
+        beforeWorldChange(event);
     }
 
     @EventHandler
     public void onQuit(PlayerQuitEvent event) {
-        endClients.remove(event.getPlayer().getUniqueId());
+        fakeClients.remove(event.getPlayer().getUniqueId());
+    }
+
+    private void beforeWorldChange(PlayerTeleportEvent event) {
+        if (event.getTo() == null || event.getFrom().getWorld().equals(event.getTo().getWorld())) return;
+        if (revert(event.getPlayer())) syncLater(event.getPlayer()); // jaga-jaga kalau teleport gagal
     }
 
     @EventHandler
@@ -161,7 +183,7 @@ public final class FakeSkyPlugin extends JavaPlugin implements Listener {
 
     /** Terapkan keadaan sekarang ke satu player, termasuk chunk di sekitarnya. */
     private void refresh(Player player) {
-        boolean switched = syncEndSky(player);
+        boolean switched = syncSky(player);
         applyTimeAndWeather(player);
         World world = player.getWorld();
         // Kalau baru ganti dimensi, chunk dikirim ulang dan biome diurus onChunkSent
@@ -181,31 +203,43 @@ public final class FakeSkyPlugin extends JavaPlugin implements Listener {
         }
     }
 
-    // ---------- Langit The End ----------
+    // ---------- Dimensi palsu (hanya di client) ----------
 
     private void syncLater(Player player) {
         Bukkit.getScheduler().runTaskLater(this, () -> {
-            if (player.isOnline() && syncEndSky(player)) applyTimeAndWeather(player);
+            if (player.isOnline() && syncSky(player)) applyTimeAndWeather(player);
         }, 20L);
     }
 
-    /** true kalau client baru saja dipindah dimension type. */
-    private boolean syncEndSky(Player player) {
-        boolean want = "end".equals(sky) && isOverworld(player.getWorld());
-        boolean has = endClients.contains(player.getUniqueId());
-        if (want == has || player.isDead()) return false;
+    /** Kembalikan client ke dimensi asli (dipakai tepat sebelum pindah world / respawn). */
+    private boolean revert(Player player) {
+        if (fakeClients.remove(player.getUniqueId()) == null) return false;
+        ServerPlayer handle = ((CraftPlayer) player).getHandle();
+        ServerLevel level = handle.serverLevel();
+        sendRespawn(handle, level, level.dimensionTypeId(), level.dimension());
+        return true;
+    }
 
-        if (want) endClients.add(player.getUniqueId());
-        else endClients.remove(player.getUniqueId());
+    /** true kalau client baru saja dipindah dimensi. */
+    private boolean syncSky(Player player) {
+        ResourceKey<Level> want = sky == null || !isOverworld(player.getWorld()) ? null
+                : sky.equals("end") ? Level.END : Level.NETHER;
+        if (want == fakeClients.get(player.getUniqueId()) || player.isDead()) return false;
+
+        if (want == null) fakeClients.remove(player.getUniqueId());
+        else fakeClients.put(player.getUniqueId(), want);
 
         player.leaveVehicle();
         player.closeInventory();
         ServerPlayer handle = ((CraftPlayer) player).getHandle();
         ServerLevel level = handle.serverLevel();
 
-        // Pindah ke dimensi bohongan dulu, supaya client membuat ulang langitnya
-        sendRespawn(handle, level, BuiltinDimensionTypes.NETHER, Level.NETHER);
-        sendRespawn(handle, level, want ? END_TYPE : level.dimensionTypeId(), level.dimension());
+        // Nama dimensi ikut diganti supaya shader memakai langit Nether/End miliknya
+        if (want == null) {
+            sendRespawn(handle, level, level.dimensionTypeId(), level.dimension());
+        } else {
+            sendRespawn(handle, level, want == Level.END ? END_TYPE : NETHER_TYPE, want);
+        }
 
         // Kirim ulang data player, lalu chunk dan entity
         Location loc = player.getLocation();
@@ -238,8 +272,8 @@ public final class FakeSkyPlugin extends JavaPlugin implements Listener {
     private boolean isReady(String name) {
         ServerLevel level = ((CraftWorld) Bukkit.getWorlds().get(0)).getHandle();
         if (findBiome(level, name) == null) return false;
-        return !name.equals("end")
-                || level.registryAccess().registryOrThrow(Registries.DIMENSION_TYPE).containsKey(END_TYPE);
+        return level.registryAccess().registryOrThrow(Registries.DIMENSION_TYPE)
+                .containsKey(name.equals("end") ? END_TYPE : NETHER_TYPE);
     }
 
     /** Hanya paket ke client: data biome di world TIDAK diubah. data null = biome asli. */
@@ -288,11 +322,13 @@ public final class FakeSkyPlugin extends JavaPlugin implements Listener {
             Path types = pack.resolve("data/fakesky/dimension_type");
             Files.createDirectories(types);
             Files.writeString(types.resolve("end_sky.json"), END_DIMENSION_JSON);
+            Files.writeString(types.resolve("nether_sky.json"),
+                    END_DIMENSION_JSON.replace("minecraft:the_end", "minecraft:the_nether"));
         } catch (IOException e) {
             getLogger().severe("Gagal membuat datapack: " + e.getMessage());
             return;
         }
-        if (!isReady("end")) {
+        if (!isReady("end") || !isReady("wastes")) {
             getLogger().warning("Datapack sudah dibuat. RESTART server sekali lagi agar /sky bisa dipakai.");
         }
     }

@@ -6,12 +6,23 @@ import net.minecraft.core.Registry;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.network.protocol.game.ClientboundChunksBiomesPacket;
+import net.minecraft.network.protocol.game.ClientboundRespawnPacket;
+import net.minecraft.network.protocol.game.ClientboundSetExperiencePacket;
+import net.minecraft.network.protocol.game.ClientboundUpdateMobEffectPacket;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.players.PlayerList;
+import net.minecraft.world.effect.MobEffectInstance;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.biome.BiomeManager;
+import net.minecraft.world.level.dimension.BuiltinDimensionTypes;
+import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.chunk.LevelChunk;
 import org.bukkit.Bukkit;
+import org.bukkit.Location;
 import org.bukkit.WeatherType;
 import org.bukkit.World;
 import org.bukkit.command.Command;
@@ -23,17 +34,27 @@ import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
 import org.bukkit.event.player.PlayerChangedWorldEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
+import org.bukkit.event.player.PlayerQuitEvent;
+import org.bukkit.event.player.PlayerRespawnEvent;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
+import java.util.UUID;
 
 public final class FakeSkyPlugin extends JavaPlugin implements Listener {
 
-    private static final List<String> OPTIONS = List.of("wastes", "crimson", "valley", "off");
+    private static final List<String> OPTIONS = List.of("wastes", "crimson", "valley", "end", "off");
+    private static final ResourceKey<DimensionType> END_TYPE = ResourceKey.create(
+            Registries.DIMENSION_TYPE, new ResourceLocation("fakesky", "end_sky"));
+
+    /** Player yang client-nya sedang memakai dimension type bergaya End. */
+    private final Set<UUID> endClients = new HashSet<>();
 
     /** Langit aktif untuk semua player. null = normal. Cuma satu, jadi tidak bisa di-stack. */
     private String sky;
@@ -59,12 +80,9 @@ public final class FakeSkyPlugin extends JavaPlugin implements Listener {
         String arg = args[0].toLowerCase(Locale.ROOT);
         if (!OPTIONS.contains(arg)) return false;
 
-        if (!arg.equals("off")) {
-            ServerLevel level = ((CraftWorld) Bukkit.getWorlds().get(0)).getHandle();
-            if (findBiome(level, arg) == null) {
-                sender.sendMessage("§cBiome langit belum terdaftar. Restart server sekali dulu.");
-                return true;
-            }
+        if (!arg.equals("off") && !isReady(arg)) {
+            sender.sendMessage("§cLangit ini belum terdaftar. Restart server sekali dulu.");
+            return true;
         }
 
         sky = arg.equals("off") ? null : arg;
@@ -84,12 +102,28 @@ public final class FakeSkyPlugin extends JavaPlugin implements Listener {
 
     @EventHandler
     public void onJoin(PlayerJoinEvent event) {
-        if (sky != null) applyTimeAndWeather(event.getPlayer());
+        if (sky == null) return;
+        applyTimeAndWeather(event.getPlayer());
+        syncLater(event.getPlayer());
     }
 
     @EventHandler
     public void onWorldChange(PlayerChangedWorldEvent event) {
-        if (sky != null) applyTimeAndWeather(event.getPlayer());
+        // Pindah world = client kembali ke dimension type asli
+        endClients.remove(event.getPlayer().getUniqueId());
+        if (sky == null) return;
+        applyTimeAndWeather(event.getPlayer());
+        syncLater(event.getPlayer());
+    }
+
+    @EventHandler
+    public void onRespawn(PlayerRespawnEvent event) {
+        syncLater(event.getPlayer());
+    }
+
+    @EventHandler
+    public void onQuit(PlayerQuitEvent event) {
+        endClients.remove(event.getPlayer().getUniqueId());
     }
 
     @EventHandler
@@ -127,9 +161,11 @@ public final class FakeSkyPlugin extends JavaPlugin implements Listener {
 
     /** Terapkan keadaan sekarang ke satu player, termasuk chunk di sekitarnya. */
     private void refresh(Player player) {
+        boolean switched = syncEndSky(player);
         applyTimeAndWeather(player);
         World world = player.getWorld();
-        if (!isOverworld(world)) return;
+        // Kalau baru ganti dimensi, chunk dikirim ulang dan biome diurus onChunkSent
+        if (switched || !isOverworld(world)) return;
 
         ServerLevel level = ((CraftWorld) world).getHandle();
         byte[] data = sky == null ? null : fakeData(level);
@@ -143,6 +179,67 @@ public final class FakeSkyPlugin extends JavaPlugin implements Listener {
                 if (chunk != null) sendBiomes(player, chunk, data);
             }
         }
+    }
+
+    // ---------- Langit The End ----------
+
+    private void syncLater(Player player) {
+        Bukkit.getScheduler().runTaskLater(this, () -> {
+            if (player.isOnline() && syncEndSky(player)) applyTimeAndWeather(player);
+        }, 20L);
+    }
+
+    /** true kalau client baru saja dipindah dimension type. */
+    private boolean syncEndSky(Player player) {
+        boolean want = "end".equals(sky) && isOverworld(player.getWorld());
+        boolean has = endClients.contains(player.getUniqueId());
+        if (want == has || player.isDead()) return false;
+
+        if (want) endClients.add(player.getUniqueId());
+        else endClients.remove(player.getUniqueId());
+
+        player.leaveVehicle();
+        player.closeInventory();
+        ServerPlayer handle = ((CraftPlayer) player).getHandle();
+        ServerLevel level = handle.serverLevel();
+
+        // Pindah ke dimensi bohongan dulu, supaya client membuat ulang langitnya
+        sendRespawn(handle, level, BuiltinDimensionTypes.NETHER, Level.NETHER);
+        sendRespawn(handle, level, want ? END_TYPE : level.dimensionTypeId(), level.dimension());
+
+        // Kirim ulang data player, lalu chunk dan entity
+        Location loc = player.getLocation();
+        PlayerList list = handle.server.getPlayerList();
+        handle.onUpdateAbilities();
+        handle.connection.teleport(loc.getX(), loc.getY(), loc.getZ(), loc.getYaw(), loc.getPitch());
+        list.sendPlayerPermissionLevel(handle);
+        list.sendLevelInfo(handle, level);
+        list.sendAllPlayerInfo(handle);
+        handle.connection.send(new ClientboundSetExperiencePacket(
+                handle.experienceProgress, handle.totalExperience, handle.experienceLevel));
+        for (MobEffectInstance effect : handle.getActiveEffects()) {
+            handle.connection.send(new ClientboundUpdateMobEffectPacket(handle.getId(), effect));
+        }
+        level.getChunkSource().removeEntity(handle);
+        level.getChunkSource().addEntity(handle);
+        return true;
+    }
+
+    private void sendRespawn(ServerPlayer handle, ServerLevel level,
+                             ResourceKey<DimensionType> type, ResourceKey<Level> dimension) {
+        handle.connection.send(new ClientboundRespawnPacket(
+                type, dimension, BiomeManager.obfuscateSeed(level.getSeed()),
+                handle.gameMode.getGameModeForPlayer(),
+                handle.gameMode.getPreviousGameModeForPlayer(),
+                level.isDebug(), level.isFlat(), ClientboundRespawnPacket.KEEP_ALL_DATA,
+                handle.getLastDeathLocation(), handle.getPortalCooldown()));
+    }
+
+    private boolean isReady(String name) {
+        ServerLevel level = ((CraftWorld) Bukkit.getWorlds().get(0)).getHandle();
+        if (findBiome(level, name) == null) return false;
+        return !name.equals("end")
+                || level.registryAccess().registryOrThrow(Registries.DIMENSION_TYPE).containsKey(END_TYPE);
     }
 
     /** Hanya paket ke client: data biome di world TIDAK diubah. data null = biome asli. */
@@ -187,15 +284,31 @@ public final class FakeSkyPlugin extends JavaPlugin implements Listener {
             Files.writeString(biomes.resolve("wastes.json"), biomeJson(0x330808, null, 0));
             Files.writeString(biomes.resolve("crimson.json"), biomeJson(0x330303, "minecraft:crimson_spore", 0.025));
             Files.writeString(biomes.resolve("valley.json"), biomeJson(0x1B4745, "minecraft:ash", 0.00625));
+            Files.writeString(biomes.resolve("end.json"), biomeJson(0xA080A0, null, 0));
+            Path types = pack.resolve("data/fakesky/dimension_type");
+            Files.createDirectories(types);
+            Files.writeString(types.resolve("end_sky.json"), END_DIMENSION_JSON);
         } catch (IOException e) {
             getLogger().severe("Gagal membuat datapack: " + e.getMessage());
             return;
         }
-        ServerLevel level = ((CraftWorld) Bukkit.getWorlds().get(0)).getHandle();
-        if (findBiome(level, "wastes") == null) {
+        if (!isReady("end")) {
             getLogger().warning("Datapack sudah dibuat. RESTART server sekali lagi agar /sky bisa dipakai.");
         }
     }
+
+    /** Sama seperti overworld, hanya "effects" (tampilan langit) milik The End. */
+    private static final String END_DIMENSION_JSON = """
+            {
+              "ultrawarm": false, "natural": true, "coordinate_scale": 1.0,
+              "has_skylight": true, "has_ceiling": false, "ambient_light": 0.0,
+              "piglin_safe": false, "bed_works": true, "respawn_anchor_works": false,
+              "has_raids": true, "logical_height": 384, "min_y": -64, "height": 384,
+              "infiniburn": "#minecraft:infiniburn_overworld",
+              "effects": "minecraft:the_end",
+              "monster_spawn_light_level": 0, "monster_spawn_block_light_limit": 0
+            }
+            """;
 
     private String biomeJson(int color, String particle, double chance) {
         String extra = particle == null ? "" :
